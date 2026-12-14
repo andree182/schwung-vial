@@ -379,6 +379,8 @@ public:
       shape = vial::PredefinedWaveFrames::kTriangle;
     else if (helm_wave == 2 || (helm_wave >= 5 && helm_wave <= 7))
       shape = vial::PredefinedWaveFrames::kSquare;
+    else if (helm_wave == 11)
+      shape = vial::PredefinedWaveFrames::kPulse;
     else
       shape = vial::PredefinedWaveFrames::kSaw;
 
@@ -389,7 +391,8 @@ public:
   }
 
   bool loadSurgeWavetableIntoOsc(int osc_index, const uint8_t *ptr, size_t avail,
-                                 size_t &consumed, float morph_pos) {
+                                 size_t &consumed, float morph_pos,
+                                 float wt_vskew = 0.0f, float wt_saturate = 0.0f) {
     consumed = 0;
     WavetableCreator *creator = getWavetableCreator(osc_index);
     if (!creator || avail < 12)
@@ -428,6 +431,10 @@ public:
       vial::WaveFrame *wf = keyframe->wave_frame();
 
       const uint8_t *frame_ptr = pcm + (size_t)src_frame * n_samples * sample_bytes;
+      float vskew_a = std::clamp(wt_vskew, -1.0f, 1.0f) * 0.5f;
+      float sat_c = std::clamp(wt_saturate, 0.0f, 1.0f);
+      float sat_clip = -8.0f * sat_c * sat_c * sat_c;
+      bool apply_wt_shaper = (std::abs(vskew_a) > 1e-4f || sat_c > 1e-4f);
       for (int i = 0; i < vial::WaveFrame::kWaveformSize; ++i) {
         float src_pos = ((float)i * (float)n_samples) / (float)vial::WaveFrame::kWaveformSize;
         int idx0 = (int)src_pos % (int)n_samples;
@@ -445,9 +452,17 @@ public:
           memcpy(&s0, frame_ptr + idx0 * 4, 4);
           memcpy(&s1, frame_ptr + idx1 * 4, 4);
         }
-        wf->time_domain[i] = s0 + frac * (s1 - s0);
+        float x = s0 + frac * (s1 - s0);
+        if (apply_wt_shaper) {
+          x = x - vskew_a * x * x + vskew_a;
+          x = std::clamp(x * (1.0f - sat_clip) + sat_clip * x * x * x, -1.0f, 1.0f);
+        }
+        wf->time_domain[i] = x;
       }
       wf->toFrequencyDomain();
+      if (std::abs(vskew_a) > 1e-4f) {
+        wf->removedDc();
+      }
     }
 
     group->addComponent(source);
@@ -873,12 +888,20 @@ public:
       float depth;
     };
     std::map<std::string, float> sp;
+    std::map<std::string, bool> sp_temposync;
+    std::map<std::string, bool> sp_deactivated;
     std::vector<SurgeMod> smods;
 
     for (auto *el : params_el->getChildIterator()) {
       std::string tag = el->getTagName().toStdString();
       if (el->hasAttribute("value")) {
         sp[tag] = (float)el->getDoubleAttribute("value", 0.0);
+      }
+      if (el->getIntAttribute("temposync", 0) != 0) {
+        sp_temposync[tag] = true;
+      }
+      if (el->getIntAttribute("deactivated", 0) != 0) {
+        sp_deactivated[tag] = true;
       }
       for (auto *mod : el->getChildWithTagNameIterator("modrouting")) {
         SurgeMod m;
@@ -893,9 +916,32 @@ public:
       auto it = sp.find(k);
       return (it != sp.end()) ? it->second : def;
     };
+    auto isTempoSynced = [&](const std::string &k) -> bool {
+      auto it = sp_temposync.find(k);
+      return (it != sp_temposync.end()) && it->second;
+    };
+    auto isDeactivated = [&](const std::string &k) -> bool {
+      auto it = sp_deactivated.find(k);
+      return (it != sp_deactivated.end()) && it->second;
+    };
 
-    std::string sc = (getP("scene_active", 0.0f) > 0.5f) ? "b_" : "a_";
+    // In Single mode (scenemode==0), use scene_active; in Split/Dual/ChSplit mode, prefer Scene A
+    // unless Scene A has no unmuted oscillators and Scene B does.
+    int scenemode = (int)std::round(getP("scenemode", 0.0f));
+    std::string sc = "a_";
+    if (scenemode == 0) {
+      sc = (getP("scene_active", 0.0f) > 0.5f) ? "b_" : "a_";
+    } else {
+      bool a_has_osc = false;
+      for (int o = 1; o <= 3; ++o) {
+        if (getP("a_mute_o" + std::to_string(o), (o == 1) ? 0.0f : 1.0f) < 0.5f &&
+            getP("a_level_o" + std::to_string(o), (o == 1) ? 1.0f : 0.0f) > 0.001f)
+          a_has_osc = true;
+      }
+      if (!a_has_osc) sc = "b_";
+    }
     float scene_oct = getP(sc + "octave", 0.0f) * 12.0f;
+    float scene_pitch = getP(sc + "pitch", 0.0f);
 
     juce::ScopedLock lock(getCriticalSection());
     loadInitPreset();
@@ -904,27 +950,48 @@ public:
     const uint8_t *wt_cursor = reinterpret_cast<const uint8_t *>(xml_end);
     size_t wt_remaining = (size_t)((raw + len) - xml_end);
     float noise_level = 0.0f;
+    bool osc_active[3] = {false, false, false};
+    int fm_mod_target_osc = -1;
+    float fm_mod_ratio = 1.0f;
+    float fm_mod_amount = 0.0f;
+    int classic_sub_src_osc = -1;
+    float classic_sub_mix = 0.0f;
+    float osc_total_pitch[3] = {0.0f, 0.0f, 0.0f};
+
+    int ws_type_pre = (int)std::round(getP(sc + "ws_type", 0.0f));
+    bool ws_is_asymmetric = (ws_type_pre == 3 || ws_type_pre == 11 ||
+                             ws_type_pre == 27 || ws_type_pre == 28);
+    auto hasModTarget = [&](const std::string &tgt) -> bool {
+      for (const auto &m : smods) {
+        if (m.target == tgt && std::abs(m.depth) > 0.001f) return true;
+      }
+      return false;
+    };
+
     for (int o = 1; o <= 3; ++o) {
       std::string okey = sc + "osc" + std::to_string(o);
       std::string vkey = "osc_" + std::to_string(o);
       bool muted = (getP(sc + "mute_o" + std::to_string(o), (o == 1) ? 0.0f : 1.0f) > 0.5f);
       float level = std::clamp(getP(sc + "level_o" + std::to_string(o), (o == 1) ? 1.0f : 0.0f), 0.0f, 1.0f);
+      bool level_modulated = !muted && hasModTarget(sc + "level_o" + std::to_string(o));
       int otype = (int)std::round(getP(okey + "_type", 0.0f));
 
       bool loaded_wt = false;
       if ((otype == 2 || otype == 7) && wt_remaining >= 12) {
         size_t consumed = 0;
         float morph = std::clamp(getP(okey + "_param0", 0.0f), 0.0f, 1.0f);
-        if (loadSurgeWavetableIntoOsc(o - 1, wt_cursor, wt_remaining, consumed, morph)) {
+        float vskew = (otype == 2) ? getP(okey + "_param1", 0.0f) : 0.0f;
+        float wtsat = (otype == 2) ? getP(okey + "_param2", 0.0f) : 0.0f;
+        if (loadSurgeWavetableIntoOsc(o - 1, wt_cursor, wt_remaining, consumed, morph, vskew, wtsat)) {
           wt_cursor += consumed;
           wt_remaining -= consumed;
           loaded_wt = true;
         }
       }
 
-      if (!muted && level > 0.001f && otype == 3) {
+      if (!muted && (level > 0.001f || level_modulated) && otype == 3) {
         // S&H Noise oscillator -> route to sample noise
-        noise_level = std::max(noise_level, level * 0.5f);
+        noise_level = std::max(noise_level, std::pow(std::max(level, 0.25f), 1.5f) * 0.5f);
         setControl(vkey + "_on", 0.0f);
         continue;
       }
@@ -932,49 +999,136 @@ public:
       if (!loaded_wt) {
         int helm_wave = 3; // Default Saw
         if (otype == 1 || otype == 5 || otype == 6) {
-          helm_wave = 0; // Sine / FM2 / FM3
+          helm_wave = 0; // Sine / FM3 / FM2
         } else if (otype == 0) {
-          // Classic osc: param0 is shape (-1..1: tri -> saw -> square)
+          // Classic osc: param0 is shape (-1 = pulse/square, 0 = saw, +1 = sharp saw)
+          // When paired with Surge's Asymmetric waveshaper, use Pulse (4) to provide even harmonics
           float shape = getP(okey + "_param0", 0.0f);
-          if (shape < -0.35f) helm_wave = 1;      // Triangle
-          else if (shape > 0.35f) helm_wave = 2;  // Square
-          else helm_wave = 3;                     // Saw
+          if (shape < -0.35f) helm_wave = ws_is_asymmetric ? 11 : 2;
+          else helm_wave = 3;
         } else if (otype == 9) {
           helm_wave = 1; // String -> Triangle
         }
         setOscillatorShape(o - 1, helm_wave);
       }
 
-      setControl(vkey + "_on", (!muted && level > 0.001f) ? 1.0f : 0.0f);
-      setControl(vkey + "_level", std::sqrt(level));
+      bool is_on = (!muted && (level > 0.001f || level_modulated));
+      osc_active[o - 1] = is_on;
+      setControl(vkey + "_on", is_on ? 1.0f : 0.0f);
+      // Surge osc level is cubic (x^3), Vial osc_level is quadratic (x^2) -> x^1.5
+      setControl(vkey + "_level", std::clamp(std::pow(level, 1.5f), 0.0f, 1.0f));
 
       float oct = getP(okey + "_octave", 0.0f) * 12.0f + scene_oct;
-      float pitch = getP(okey + "_pitch", 0.0f);
-      int semi = (int)std::round(oct + pitch);
-      float fine = (oct + pitch) - (float)semi;
+      float pitch = getP(okey + "_pitch", 0.0f) + scene_pitch;
+      float total_st = oct + pitch;
+      osc_total_pitch[o - 1] = total_st;
+
+      // Classic osc param3 is Sub Mix (0..1); if heavily sub-dominant, remember for sub-osc or shift
+      if (is_on && otype == 0) {
+        float sub_mix = std::clamp(getP(okey + "_param3", 0.0f), 0.0f, 1.0f);
+        if (sub_mix > 0.85f) {
+          total_st -= 12.0f;
+          osc_total_pitch[o - 1] = total_st;
+        } else if (sub_mix > 0.25f && classic_sub_src_osc < 0) {
+          classic_sub_src_osc = o - 1;
+          classic_sub_mix = sub_mix;
+        }
+      }
+
+      int semi = (int)std::round(total_st);
+      float fine = total_st - (float)semi;
       setControl(vkey + "_transpose", std::clamp((float)semi, -48.0f, 48.0f));
       setControl(vkey + "_tune", std::clamp(fine, -1.0f, 1.0f));
 
-      int uni_voices = std::clamp((int)std::round(getP(okey + "_param6", 1.0f)), 1, 16);
-      float uni_detune = std::clamp(getP(okey + "_param5", 0.1f) * 8.0f, 0.0f, 10.0f);
-      setControl(vkey + "_unison_voices", (float)uni_voices);
-      setControl(vkey + "_unison_detune", uni_detune);
+      // Only oscillator types with Unison Detune/Voices in param5/param6:
+      // 0=Classic, 1=Sine, 2=Wavetable, 3=S&H, 7=Window, 8=Modern, 11=Alias
+      // (FM3=5, FM2=6, String=9, Twist=10 use param5/param6 for FM/physical params!)
+      bool has_unison_p56 = (otype == 0 || otype == 1 || otype == 2 || otype == 3 ||
+                             otype == 7 || otype == 8 || otype == 11);
+      if (has_unison_p56) {
+        int uni_voices = std::clamp((int)std::round(getP(okey + "_param6", 1.0f)), 1, 16);
+        float uni_detune = std::clamp(getP(okey + "_param5", 0.1f) * 8.0f, 0.0f, 10.0f);
+        setControl(vkey + "_unison_voices", (float)uni_voices);
+        setControl(vkey + "_unison_detune", uni_detune);
+      } else {
+        setControl(vkey + "_unison_voices", 1.0f);
+        setControl(vkey + "_unison_detune", 0.0f);
+      }
 
-      if ((otype == 5 || otype == 6) && o == 1) {
-        float fm_amt = std::clamp(std::abs(getP(okey + "_param0", 0.0f)) * 0.4f, 0.0f, 0.45f);
-        if (fm_amt > 0.01f) {
-          setControl("osc_1_distortion_type", 7.0f);
-          setControl("osc_1_distortion_amount", fm_amt);
+      // FM3 (otype==5) / FM2 (otype==6): record M1 amount & ratio to wire silent modulator if possible
+      if (is_on && (otype == 5 || otype == 6) && o == 1) {
+        float m1_amt = std::abs(getP(okey + "_param0", 0.0f));
+        float m1_rat = std::max(0.25f, getP(okey + "_param1", 1.0f));
+        if (m1_amt > 0.01f) {
+          fm_mod_target_osc = 0;
+          fm_mod_amount = std::clamp(m1_amt * 0.45f, 0.0f, 0.45f);
+          fm_mod_ratio = m1_rat;
         }
       }
     }
 
+    // Wire FM modulator onto Osc 2 (silent carrier) when Osc 1 is FM2/FM3 and Osc 2 is unused
+    if (fm_mod_target_osc == 0 && !osc_active[1]) {
+      setOscillatorShape(1, 0); // Sine modulator
+      setControl("osc_2_on", 1.0f);
+      setControl("osc_2_level", 0.0f); // Silent direct output, feeds kFmOscillatorA pre-level
+      float mod_st = osc_total_pitch[0] + 12.0f * std::log2(fm_mod_ratio);
+      int semi = (int)std::round(mod_st);
+      setControl("osc_2_transpose", std::clamp((float)semi, -48.0f, 48.0f));
+      setControl("osc_2_tune", std::clamp(mod_st - (float)semi, -1.0f, 1.0f));
+      setControl("osc_2_unison_voices", 1.0f);
+      setControl("osc_1_distortion_type", 7.0f); // kFmOscillatorA (FM <- Osc 2)
+      setControl("osc_1_distortion_amount", fm_mod_amount);
+    }
+
+    // Spawn Classic sub-oscillator on unused Osc 3 if present
+    if (classic_sub_src_osc >= 0 && !osc_active[2]) {
+      setOscillatorShape(2, 2); // Square sub
+      setControl("osc_3_on", 1.0f);
+      setControl("osc_3_level", std::clamp(classic_sub_mix * 0.8f, 0.0f, 0.85f));
+      float sub_st = osc_total_pitch[classic_sub_src_osc] - 12.0f;
+      int semi = (int)std::round(sub_st);
+      setControl("osc_3_transpose", std::clamp((float)semi, -48.0f, 48.0f));
+      setControl("osc_3_tune", std::clamp(sub_st - (float)semi, -1.0f, 1.0f));
+      setControl("osc_3_unison_voices", 1.0f);
+    }
+
+    // Ring Modulators (ring12 / ring23): wire Vial kRmOscillatorA/B when direct oscs are muted
+    bool ring12_on = (getP(sc + "mute_ring12", 1.0f) < 0.5f);
+    float ring12_lvl = std::clamp(getP(sc + "level_ring12", 0.0f), 0.0f, 1.0f);
+    if (ring12_on && ring12_lvl > 0.01f && !osc_active[0]) {
+      setControl("osc_1_on", 1.0f);
+      setControl("osc_1_level", std::clamp(std::pow(ring12_lvl, 1.5f), 0.0f, 1.0f));
+      osc_active[0] = true;
+      if (!osc_active[1]) {
+        setControl("osc_2_on", 1.0f);
+        setControl("osc_2_level", 0.0f); // Silent RM modulator
+      }
+      setControl("osc_1_distortion_type", 10.0f); // kRmOscillatorA (RM <- Osc 2)
+      setControl("osc_1_distortion_amount", 1.0f);
+    }
+    bool ring23_on = (getP(sc + "mute_ring23", 1.0f) < 0.5f);
+    float ring23_lvl = std::clamp(getP(sc + "level_ring23", 0.0f), 0.0f, 1.0f);
+    if (ring23_on && ring23_lvl > 0.01f && !osc_active[1]) {
+      setControl("osc_2_on", 1.0f);
+      setControl("osc_2_level", std::clamp(std::pow(ring23_lvl, 1.5f), 0.0f, 1.0f));
+      osc_active[1] = true;
+      if (!osc_active[2]) {
+        setControl("osc_3_on", 1.0f);
+        setControl("osc_3_level", 0.0f); // Silent RM modulator
+      }
+      setControl("osc_2_distortion_type", 11.0f); // kRmOscillatorB (RM <- Osc 3)
+      setControl("osc_2_distortion_amount", 1.0f);
+    }
+
     // Scene Noise -> Vial Sample
     bool noise_muted = (getP(sc + "mute_noise", 1.0f) > 0.5f);
+    bool noise_modulated = !noise_muted && hasModTarget(sc + "level_noise");
     if (!noise_muted) {
-      noise_level = std::max(noise_level, std::clamp(getP(sc + "level_noise", 0.0f), 0.0f, 1.0f));
+      float nl = std::clamp(getP(sc + "level_noise", 0.0f), 0.0f, 1.0f);
+      noise_level = std::max(noise_level, std::pow(nl, 1.5f));
     }
-    setControl("sample_on", noise_level > 0.001f ? 1.0f : 0.0f);
+    setControl("sample_on", (noise_level > 0.001f || noise_modulated) ? 1.0f : 0.0f);
     setControl("sample_level", noise_level);
 
     // Envelopes: Surge env1 = Amp EG -> Vial env_1; Surge env2 = Filter EG -> Vial env_2
@@ -983,29 +1137,47 @@ public:
       float sec = std::pow(2.0f, std::clamp(log2_sec, -8.0f, 5.0f));
       return std::clamp(std::pow(sec, 0.25f), 0.0f, 2.37842f);
     };
+    // Surge ADSR decay/release shapes: 0=linear, 1=quadratic (phase^2), 2=cubic (phase^3)
+    auto surgeEnvShapeToPower = [](float shape) -> float {
+      int s = (int)std::round(shape);
+      if (s <= 0) return 0.0f;
+      if (s == 1) return -2.5f;
+      return -5.5f;
+    };
     setControl("env_1_attack", surgeEnvToVial(getP(sc + "env1_attack", -8.0f)));
     setControl("env_1_decay", surgeEnvToVial(getP(sc + "env1_decay", 0.0f)));
     setControl("env_1_sustain", std::clamp(getP(sc + "env1_sustain", 1.0f), 0.0f, 1.0f));
     setControl("env_1_release", surgeEnvToVial(getP(sc + "env1_release", -2.0f)));
+    setControl("env_1_decay_power", surgeEnvShapeToPower(getP(sc + "env1_decay_shape", 1.0f)));
+    setControl("env_1_release_power", surgeEnvShapeToPower(getP(sc + "env1_release_shape", 1.0f)));
 
     setControl("env_2_attack", surgeEnvToVial(getP(sc + "env2_attack", -8.0f)));
     setControl("env_2_decay", surgeEnvToVial(getP(sc + "env2_decay", 0.0f)));
     setControl("env_2_sustain", std::clamp(getP(sc + "env2_sustain", 0.5f), 0.0f, 1.0f));
     setControl("env_2_release", surgeEnvToVial(getP(sc + "env2_release", -2.0f)));
+    setControl("env_2_decay_power", surgeEnvShapeToPower(getP(sc + "env2_decay_shape", 1.0f)));
+    setControl("env_2_release_power", surgeEnvShapeToPower(getP(sc + "env2_release_shape", 1.0f)));
 
     // Dual Filters (a_filter1 / a_filter2 -> filter_1 / filter_2)
+    // Surge sst::filters::FilterType enum:
+    //   0=Off, 1=LP12, 2=LP24, 3=LPMoog(24), 4=HP12, 5=HP24, 6=BP12, 7=Notch12,
+    //   10=VintageLadder(LP24), 11=OBXd12LP, 12=OBXd24LP, 13=K35LP, 14=K35HP,
+    //   15=DiodeLP, 16=CutoffWarpLP, 17=HP, 18=Notch, 19=BP,
+    //   20=OBXdHP, 21=OBXdNotch, 22=OBXdBP, 23=BP24, 24=Notch24
+    float ktrk_root = getP(sc + "ktrkroot", 60.0f);
     auto mapSurgeFilter = [&](int fidx) {
       std::string fk = sc + "filter" + std::to_string(fidx);
       std::string vk = "filter_" + std::to_string(fidx);
       int ftype = (int)std::round(getP(fk + "_type", 0.0f));
-      if (ftype <= 0) {
+      if (ftype <= 0 || isDeactivated(fk + "_type")) {
         setControl(vk + "_on", 0.0f);
         return;
       }
       setControl(vk + "_on", 1.0f);
-      float cutoff = std::clamp(69.0f + getP(fk + "_cutoff", 0.0f), 8.0f, 136.0f);
-      float res = std::clamp(getP(fk + "_resonance", 0.0f), 0.0f, 0.92f);
       float kt = std::clamp(getP(fk + "_keytrack", 0.0f), -1.0f, 1.0f);
+      // Surge cutoff = 69 + f_cut + kt*(note - ktrk_root); Vial kMidiTrackCenter = 60
+      float cutoff = std::clamp(69.0f + getP(fk + "_cutoff", 0.0f) + kt * (60.0f - ktrk_root), 8.0f, 136.0f);
+      float res = std::clamp(getP(fk + "_resonance", 0.0f), 0.0f, 0.92f);
       setControl(vk + "_cutoff", cutoff);
       setControl(vk + "_resonance", res);
       setControl(vk + "_keytrack", kt);
@@ -1013,19 +1185,101 @@ public:
       setControl(vk + "_osc2_input", 1.0f);
       setControl(vk + "_osc3_input", 1.0f);
       setControl(vk + "_sample_input", 1.0f);
-      setControl(vk + "_model", 0.0f); // Analog
-      // Surge filter types: 1/2=LP12/24, 3/4=HP12/24, 5/6=BP12/24
-      if (ftype == 3 || ftype == 4 || ftype == 21) {
-        setControl(vk + "_blend", 2.0f); // HP
-      } else if (ftype == 5 || ftype == 6 || ftype == 22) {
-        setControl(vk + "_blend", 1.0f); // BP
+
+      if (ftype == 3 || ftype == 10) {
+        setControl(vk + "_model", 2.0f); // Ladder (Moog / Vintage Ladder)
+        setControl(vk + "_blend", 0.0f);
+        setControl(vk + "_style", 1.0f);
+      } else if (ftype == 15) {
+        setControl(vk + "_model", 4.0f); // Diode
+        setControl(vk + "_blend", 0.0f);
+        setControl(vk + "_style", 0.0f);
       } else {
-        setControl(vk + "_blend", 0.0f); // LP
+        setControl(vk + "_model", 0.0f); // Analog
+        bool is_hp = (ftype == 4 || ftype == 5 || ftype == 14 || ftype == 17 ||
+                      ftype == 20 || ftype == 29);
+        bool is_bp = (ftype == 6 || ftype == 19 || ftype == 22 || ftype == 23 ||
+                      ftype == 31);
+        bool is_notch = (ftype == 7 || ftype == 18 || ftype == 21 || ftype == 24 ||
+                         ftype == 30);
+        bool is_24 = (ftype == 2 || ftype == 5 || ftype == 12 || ftype == 23 ||
+                      ftype == 24);
+        if (is_hp) {
+          setControl(vk + "_blend", 2.0f);
+          setControl(vk + "_style", is_24 ? 1.0f : 0.0f);
+        } else if (is_bp) {
+          setControl(vk + "_blend", 1.0f);
+          setControl(vk + "_style", is_24 ? 1.0f : 0.0f);
+        } else if (is_notch) {
+          setControl(vk + "_blend", 1.0f);
+          setControl(vk + "_style", 2.0f); // Notch
+        } else {
+          setControl(vk + "_blend", 0.0f);
+          setControl(vk + "_style", is_24 ? 1.0f : 0.0f);
+        }
       }
-      setControl(vk + "_style", (ftype == 2 || ftype == 4 || ftype == 6) ? 1.0f : 0.0f);
     };
     mapSurgeFilter(1);
     mapSurgeFilter(2);
+
+    // Self-oscillating / Comb filter fallback (e.g., Keys/Circus 2, Plucks/Simple Waveguide):
+    // When all 3 oscillators are muted and a filter has self-oscillating resonance (>= 0.92) or
+    // Comb type (8 / 25), synthesize the ringing filter pitch on Osc 1 as a Sine wave.
+    if (!osc_active[0] && !osc_active[1] && !osc_active[2]) {
+      int f1t = (int)std::round(getP(sc + "filter1_type", 0.0f));
+      float f1r = getP(sc + "filter1_resonance", 0.0f);
+      int f2t = (int)std::round(getP(sc + "filter2_type", 0.0f));
+      float f2r = getP(sc + "filter2_resonance", 0.0f);
+      bool f1_self = (f1t > 0 && (f1r >= 0.92f || f1t == 8 || f1t == 25));
+      bool f2_self = (f2t > 0 && (f2r >= 0.92f || f2t == 8 || f2t == 25));
+      if (f1_self || f2_self) {
+        std::string fk = f1_self ? (sc + "filter1") : (sc + "filter2");
+        // Surge filter cutoff=0 is A4 (MIDI 69); with keytrack=1, C4 (60) plays cutoff + 9 st
+        float cut_rel = getP(fk + "_cutoff", 0.0f);
+        float pitch_st = cut_rel + 9.0f + scene_pitch;
+        int semi = (int)std::round(pitch_st);
+        setOscillatorShape(0, 0); // Pure Sine (self-oscillating filter tone)
+        setControl("osc_1_on", 1.0f);
+        setControl("osc_1_level", 0.70f);
+        setControl("osc_1_transpose", std::clamp((float)semi, -48.0f, 48.0f));
+        setControl("osc_1_tune", std::clamp(pitch_st - (float)semi, -1.0f, 1.0f));
+        setControl("osc_1_unison_voices", 1.0f);
+        osc_active[0] = true;
+        // Bypass the self-oscillating filter itself so HP/Comb doesn't attenuate the synthesized tone
+        if (f1_self) setControl("filter_1_on", 0.0f);
+        if (f2_self) setControl("filter_2_on", 0.0f);
+      }
+    }
+
+    // Wire oscillator & sample destinations properly into Filter 1 / Filter 2
+    // (Vial defaults osc_2_destination=1 and osc_3_destination=3, which bypassed Filter 1!)
+    bool f1_on = (getControl("filter_1_on") > 0.5f);
+    bool f2_on = (getControl("filter_2_on") > 0.5f);
+    int fcfg = (int)std::round(getP(sc + "fb_config", 0.0f));
+    // Surge filter_config: 0=serial1, 1=serial2, 2=serial3, 7=wide (serial); 3=dual1, 4=dual2, 5=stereo, 6=ring
+    bool serial_filters = (fcfg == 0 || fcfg == 1 || fcfg == 2 || fcfg == 7);
+    float default_dest = 3.0f; // kEffects (bypass filters)
+    if (f1_on && f2_on) {
+      if (serial_filters) {
+        default_dest = 0.0f; // kFilter1 -> Filter 2 via filter_2_filter_input
+        setControl("filter_2_filter_input", 1.0f);
+      } else {
+        default_dest = 2.0f; // kDualFilters (parallel)
+        setControl("filter_2_filter_input", 0.0f);
+      }
+    } else if (f1_on) {
+      default_dest = 0.0f; // kFilter1
+      setControl("filter_2_filter_input", 0.0f);
+    } else if (f2_on) {
+      default_dest = 1.0f; // kFilter2
+      setControl("filter_2_filter_input", 0.0f);
+    } else {
+      setControl("filter_2_filter_input", 0.0f);
+    }
+    setControl("osc_1_destination", default_dest);
+    setControl("osc_2_destination", default_dest);
+    setControl("osc_3_destination", default_dest);
+    setControl("sample_destination", default_dest);
 
     // LFOs 1-3 (a_lfo1..3 -> lfo_1..3)
     for (int l = 1; l <= 3; ++l) {
@@ -1046,45 +1300,213 @@ public:
     }
 
     // FX Slots (fx1..fx8 -> Vial FX chain)
-    if (getP("fx_bypass", 0.0f) < 0.5f) {
+    // Surge slot layout:
+    //   1,2 = Scene A inserts; 3,4 = Scene B inserts;
+    //   5 = Send FX 1; 6 = Send FX 2; 7,8 = Global FX 1,2
+    // Surge fx_bypass: 0=all, 1=no_sends, 2=scene_fx_only, 3=no_fx
+    // Surge fx_disable: bitmask (bit = slot - 1)
+    int fx_bypass_mode = (int)std::round(getP("fx_bypass", 0.0f));
+    int fx_disable_mask = (int)std::round(getP("fx_disable", 0.0f));
+    float extra_fx_gain_db = 0.0f;
+    float best_delay_wet = 0.0f;
+    float best_reverb_wet = 0.0f;
+
+    auto ampToLin = [](float x) -> float {
+      float c = std::clamp(x, 0.0f, 2.0f);
+      return c * c * c;
+    };
+    // Convert parallel send wet gain (wet/dry ratio) to Vial equal-power dry_wet [0..1]
+    auto sendGainToWet = [](float wet_ratio) -> float {
+      if (wet_ratio <= 0.001f) return 0.0f;
+      return std::clamp((2.0f / 3.14159265f) * std::atan(wet_ratio), 0.0f, 0.75f);
+    };
+
+    if (fx_bypass_mode < 3) {
       for (int slot = 1; slot <= 8; ++slot) {
+        if (fx_disable_mask & (1 << (slot - 1)))
+          continue;
+
+        bool is_scene_a_ins = (slot == 1 || slot == 2);
+        bool is_scene_b_ins = (slot == 3 || slot == 4);
+        bool is_send = (slot == 5 || slot == 6);
+        bool is_global = (slot == 7 || slot == 8);
+
+        if (sc == "a_" && is_scene_b_ins) continue;
+        if (sc == "b_" && is_scene_a_ins) continue;
+        if (is_send && fx_bypass_mode != 0) continue;
+        if (is_global && fx_bypass_mode > 1) continue;
+
+        float bus_scale = 1.0f;
+        if (is_send) {
+          int sidx = (slot == 5) ? 1 : 2;
+          float send_lvl = getP(sc + "send_fx_" + std::to_string(sidx), 0.0f);
+          float ret_lvl = getP("volume_FX" + std::to_string(sidx), 1.0f);
+          bus_scale = ampToLin(send_lvl) * ampToLin(ret_lvl);
+          if (bus_scale < 0.01f)
+            continue;
+        }
+
         std::string fxk = "fx" + std::to_string(slot);
         int fx_type = (int)std::round(getP(fxk + "_type", 0.0f));
-        if (fx_type == 1) { // Delay
-          setControl("delay_on", 1.0f);
-          setControl("delay_dry_wet", std::clamp(getP(fxk + "_p10", 0.25f), 0.0f, 0.8f));
-          setControl("delay_feedback", std::clamp(getP(fxk + "_p2", 0.35f), 0.0f, 0.85f));
-        } else if (fx_type == 2 || fx_type == 11) { // Reverb 1 / 2
-          setControl("reverb_on", 1.0f);
-          setControl("reverb_dry_wet", std::clamp(getP(fxk + "_p10", 0.25f), 0.0f, 0.8f));
-        } else if (fx_type == 3) { // Phaser
-          setControl("phaser_on", 1.0f);
-          setControl("phaser_dry_wet", std::clamp(getP(fxk + "_p10", 0.4f), 0.0f, 0.8f));
-        } else if (fx_type == 4) { // Rotary Speaker (Leslie vibrato/Doppler) -> Vial Chorus
-          setControl("chorus_on", 1.0f);
-          setControl("chorus_sync", 0.0f);
-          setControl("chorus_frequency", std::clamp(getP(fxk + "_p0", 2.0f), -6.0f, 3.0f));
-          setControl("chorus_mod_depth", 0.65f);
-          setControl("chorus_dry_wet", 0.7f);
-          setControl("chorus_voices", 1.0f);
-        } else if (fx_type == 5) { // Distortion
-          setControl("distortion_on", 1.0f);
-          setControl("distortion_drive", std::clamp(getP(fxk + "_p3", 6.0f), 0.0f, 20.0f));
-          setControl("distortion_mix", std::clamp(getP(fxk + "_p10", 0.5f), 0.0f, 1.0f));
-        } else if (fx_type == 9) { // Chorus
-          setControl("chorus_on", 1.0f);
-          setControl("chorus_dry_wet", std::clamp(getP(fxk + "_p10", 0.35f), 0.0f, 0.8f));
-        } else if (fx_type == 12) { // Flanger
-          setControl("flanger_on", 1.0f);
-          setControl("flanger_dry_wet", std::clamp(getP(fxk + "_p10", 0.35f), 0.0f, 0.8f));
+        if (fx_type <= 0)
+          continue;
+
+        auto mapWet = [&](float raw_mix) -> float {
+          float m = std::clamp(raw_mix, 0.0f, 1.0f);
+          return is_send ? sendGainToWet(bus_scale * m) : std::clamp(m, 0.0f, 0.85f);
+        };
+
+        if (fx_type == 1) { // Delay: p0=timeL, p1=timeR, p2=feedback, p10=mix
+          float wet = mapWet(getP(fxk + "_p10", 0.25f));
+          if (wet > 0.01f && wet >= best_delay_wet) {
+            best_delay_wet = wet;
+            setControl("delay_on", 1.0f);
+            setControl("delay_dry_wet", wet);
+            setControl("delay_feedback", std::clamp(getP(fxk + "_p2", 0.0f), -0.85f, 0.85f));
+
+            float tL = getP(fxk + "_p0", -2.0f);
+            bool syncL = isTempoSynced(fxk + "_p0");
+            bool r_linked = isDeactivated(fxk + "_p1");
+            float tR = r_linked ? tL : getP(fxk + "_p1", tL);
+            bool syncR = r_linked ? syncL : isTempoSynced(fxk + "_p1");
+
+            auto setDelayTime = [&](const std::string &prefix, float t_log2, bool synced) {
+              if (synced && std::abs(t_log2 - std::round(t_log2)) < 0.08f) {
+                setControl(prefix + "_sync", 1.0f);
+                setControl(prefix + "_tempo", std::clamp(8.0f - std::round(t_log2), 4.0f, 12.0f));
+              } else {
+                // Seconds mode: Vial frequency = log2(Hz) = -log2(seconds)
+                // If tempo-synced non-integer beat at 120 BPM (1 beat = 0.5s): -t_log2 + 1.0
+                float freq_log2 = synced ? (-t_log2 + 1.0f) : (-t_log2);
+                setControl(prefix + "_sync", 0.0f);
+                setControl(prefix + "_frequency", std::clamp(freq_log2, -2.0f, 9.0f));
+              }
+            };
+            setDelayTime("delay", tL, syncL);
+            setDelayTime("delay_aux", tR, syncR);
+            setControl("delay_style", (std::abs(tL - tR) > 0.05f) ? 1.0f : 0.0f);
+          }
+        } else if (fx_type == 2 || fx_type == 11) { // Reverb 1 (p9=mix, p3=decay) / Reverb 2 (p9=mix, p2=decay)
+          float wet = mapWet(getP(fxk + "_p9", 0.25f));
+          if (wet > 0.01f && wet >= best_reverb_wet) {
+            best_reverb_wet = wet;
+            setControl("reverb_on", 1.0f);
+            setControl("reverb_dry_wet", wet);
+            float dec_log2 = getP(fxk + (fx_type == 2 ? "_p3" : "_p2"), 0.5f);
+            float dec_sec = std::clamp(std::pow(2.0f, std::clamp(dec_log2, -3.0f, 4.0f)), 0.1f, 8.0f);
+            setControl("reverb_decay_time", dec_sec);
+          }
+        } else if (fx_type == 3) { // Phaser: p1=fb, p3=rate, p4=depth, p6=mix
+          float wet = mapWet(getP(fxk + "_p6", 0.4f));
+          if (wet > 0.01f) {
+            setControl("phaser_on", 1.0f);
+            setControl("phaser_dry_wet", wet);
+            setControl("phaser_feedback", std::clamp(std::abs(getP(fxk + "_p1", 0.3f)), 0.0f, 0.85f));
+          }
+        } else if (fx_type == 4) { // Rotary Speaker -> Vial Chorus
+          float wet = is_send ? sendGainToWet(bus_scale) : 0.65f;
+          if (wet > 0.01f) {
+            setControl("chorus_on", 1.0f);
+            setControl("chorus_sync", 0.0f);
+            setControl("chorus_frequency", std::clamp(getP(fxk + "_p0", 2.0f), -6.0f, 3.0f));
+            setControl("chorus_mod_depth", 0.65f);
+            setControl("chorus_dry_wet", wet);
+            setControl("chorus_voices", 1.0f);
+          }
+        } else if (fx_type == 5) { // Distortion: p4=drive(dB), p10=post_gain(dB), p11=model
+          float drive_db = getP(fxk + "_p4", 0.0f);
+          float post_db = getP(fxk + "_p10", 0.0f);
+          if (!is_send) {
+            extra_fx_gain_db += std::clamp(post_db, -18.0f, 6.0f);
+          }
+          if (drive_db > 0.5f) {
+            setControl("distortion_on", 1.0f);
+            setControl("distortion_type", 0.0f); // Soft Clip
+            setControl("distortion_drive", std::clamp(drive_db, 0.0f, 18.0f));
+            setControl("distortion_mix", is_send ? sendGainToWet(bus_scale) : 0.85f);
+          }
+        } else if (fx_type == 6) { // 3-Band Parametric EQ: p0/p3/p6=band gains, p9=eq3_gain (dB)
+          if (!is_send) {
+            float eq_avg = (getP(fxk + "_p0", 0.0f) + getP(fxk + "_p3", 0.0f) + getP(fxk + "_p6", 0.0f)) / 3.0f;
+            float eq_net = getP(fxk + "_p9", 0.0f) + eq_avg * 0.7f;
+            extra_fx_gain_db += std::clamp(eq_net, -18.0f, 6.0f);
+          }
+        } else if (fx_type == 8) { // Conditioner: p6=cond_gain (dB)
+          if (!is_send) {
+            extra_fx_gain_db += std::clamp(getP(fxk + "_p6", 0.0f), -24.0f, 12.0f);
+          }
+        } else if (fx_type == 9) { // Chorus: p1=rate, p2=depth, p3=fb, p6=mix
+          float wet = mapWet(getP(fxk + "_p6", 0.35f));
+          if (wet > 0.01f) {
+            setControl("chorus_on", 1.0f);
+            setControl("chorus_dry_wet", wet);
+            setControl("chorus_feedback", std::clamp(std::abs(getP(fxk + "_p3", 0.2f)), 0.0f, 0.8f));
+          }
+        } else if (fx_type == 12) { // Flanger: p2=rate, p3=depth, p7=fb, p10=mix
+          float wet = mapWet(getP(fxk + "_p10", 0.35f));
+          if (wet > 0.01f) {
+            setControl("flanger_on", 1.0f);
+            setControl("flanger_dry_wet", wet);
+            setControl("flanger_feedback", std::clamp(std::abs(getP(fxk + "_p7", 0.3f)), 0.0f, 0.8f));
+          }
         }
       }
     }
 
+    // Surge per-voice Waveshaper (a_ws_type / a_ws_drive) -> Vial Distortion (if not already set by FX slot)
+    int ws_type = (int)std::round(getP(sc + "ws_type", 0.0f));
+    if (ws_type > 0 && getControl("distortion_on") < 0.5f) {
+      float ws_drive = getP(sc + "ws_drive", 0.0f);
+      // Map Surge waveshaper families to Vial Distortion::Type:
+      // 0=SoftClip (Soft, Asymmetric, OJD, Tube), 1=HardClip (Hard, Fuzz, Clip),
+      // 3=SinFold (Sine, Fold, Chebyshev, Wavefolders), 4=BitCrush (Digital, Bitcrusher)
+      float dist_type = 0.0f;
+      if (ws_type == 2 || ws_type == 7 || ws_type == 8 ||
+          ws_type == 10 || ws_type == 11 || ws_type == 14 ||
+          (ws_type >= 25 && ws_type <= 32)) {
+        dist_type = 1.0f; // HardClip
+      } else if (ws_type == 4 || ws_type == 15 ||
+                 (ws_type >= 18 && ws_type <= 24) ||
+                 (ws_type >= 33 && ws_type <= 38)) {
+        dist_type = 3.0f; // SinFold
+      } else if (ws_type == 5 || ws_type >= 39) {
+        dist_type = 4.0f; // BitCrush
+      }
+      // Surge per-voice waveshaper sees ~+12 dB hotter signal than Vial post-filter FX bus
+      float vial_drive = std::clamp(ws_drive + 12.0f, 0.0f, 24.0f);
+      setControl("distortion_on", 1.0f);
+      setControl("distortion_type", dist_type);
+      setControl("distortion_drive", vial_drive);
+      setControl("distortion_mix", 0.90f);
+      // In Surge the waveshaper sits before Filter 2; enable Vial's post-distortion LP filter
+      // when a lowpass filter is active so upper distortion buzz rolls off like Surge.
+      bool f2_is_lp = f2_on && (getControl("filter_2_blend") < 0.5f);
+      bool f1_is_lp = f1_on && (getControl("filter_1_blend") < 0.5f);
+      if (f2_is_lp || f1_is_lp) {
+        float post_cut = f2_is_lp
+                             ? std::clamp(getControl("filter_2_cutoff") + 24.0f, 70.0f, 118.0f)
+                             : std::clamp(getControl("filter_1_cutoff") + 34.0f, 84.0f, 122.0f);
+        setControl("distortion_filter_order", 2.0f); // Post
+        setControl("distortion_filter_blend", 0.0f); // LP
+        setControl("distortion_filter_cutoff", post_cut);
+        setControl("distortion_filter_resonance", 0.12f);
+      }
+      // Compensate for distortion makeup gain so overall volume stays matched
+      extra_fx_gain_db -= std::clamp((vial_drive - 2.0f) * 0.65f, 0.0f, 10.0f);
+    }
+
+    // Velocity sensitivity: Surge vca_velsense (dB at vel=0, typically -24..0 dB) -> Vial velocity_track [0..1]
+    float vca_velsense = getP(sc + "vca_velsense", 0.0f);
+    setControl("velocity_track", std::clamp(-vca_velsense / 18.0f, 0.0f, 1.0f));
+
     // Master Volume, Polyphony, Portamento, Legato
+    // Surge a_volume is cubic (amp_to_linear = x^3 -> 60*log10(x) dB); a_vca_level & volume are dB
+    // Also compensate for Surge plugin output_gain (0.5) vs Vial output_gain (0.8) (~4.1 dB) + headroom
     float scene_vol = std::clamp(getP(sc + "volume", 0.85f), 0.05f, 1.5f);
+    float vca_db = std::clamp(getP(sc + "vca_level", 0.0f), -36.0f, 12.0f);
     float global_db = std::clamp(getP("volume", 0.0f), -48.0f, 6.0f);
-    float total_db = std::clamp(global_db + 20.0f * log10f(scene_vol), -80.0f, 6.0f);
+    float total_db = std::clamp(global_db + 60.0f * log10f(scene_vol) + vca_db + extra_fx_gain_db - 10.0f,
+                                -80.0f, 6.0f);
     float vial_vol = std::clamp((total_db + 80.0f) * (total_db + 80.0f), 0.0f, 7399.4404f);
     setControl("volume", vial_vol);
 
@@ -1123,10 +1545,14 @@ public:
       std::string vdst = translateSurgeModDest(sc, m.target);
       if (!vsrc.empty() && !vdst.empty() && std::abs(m.depth) > 0.001f) {
         float amt = m.depth;
-        if (vdst == "filter_1_cutoff" || vdst == "filter_2_cutoff")
-          amt = std::clamp(m.depth / 128.0f, -1.0f, 1.0f);
-        else
+        if (vdst == "filter_1_cutoff" || vdst == "filter_2_cutoff") {
+          float scale = (m.target == sc + "filter1_envmod" || m.target == sc + "filter2_envmod") ? 0.65f : 1.0f;
+          amt = std::clamp((m.depth * scale) / 128.0f, -1.0f, 1.0f);
+        } else if (vdst == "distortion_drive") {
+          amt = std::clamp(m.depth / 60.0f, -1.0f, 1.0f);
+        } else {
           amt = std::clamp(m.depth, -1.0f, 1.0f);
+        }
         connectModulationSafe(vsrc, vdst, amt);
       }
     }
@@ -1191,13 +1617,17 @@ private:
 
   static std::string translateSurgeModDest(const std::string &sc, const std::string &target) {
     if (target == sc + "filter1_cutoff")    return "filter_1_cutoff";
+    if (target == sc + "filter1_envmod")    return "filter_1_cutoff";
     if (target == sc + "filter1_resonance") return "filter_1_resonance";
     if (target == sc + "filter2_cutoff")    return "filter_2_cutoff";
+    if (target == sc + "filter2_envmod")    return "filter_2_cutoff";
     if (target == sc + "filter2_resonance") return "filter_2_resonance";
+    if (target == sc + "ws_drive")          return "distortion_drive";
     if (target == sc + "volume")            return "volume";
     if (target == sc + "level_o1")          return "osc_1_level";
     if (target == sc + "level_o2")          return "osc_2_level";
     if (target == sc + "level_o3")          return "osc_3_level";
+    if (target == sc + "level_noise")       return "sample_level";
     if (target == sc + "osc1_pitch")        return "osc_1_tune";
     if (target == sc + "osc2_pitch")        return "osc_2_tune";
     if (target == sc + "osc3_pitch")        return "osc_3_tune";
@@ -1480,6 +1910,11 @@ static void apply_cpu_limits(vial_instance_t *inst) {
     if (cur_u > (float)inst->max_unison) {
       set_control_both(inst, unison_keys[i], (float)inst->max_unison);
     }
+  }
+
+  /* Cap Chorus to 2 stereo voice pairs (4 voices instead of 8) to save ~50% Chorus CPU */
+  if (inst->synth->getControl("chorus_voices", 2.0f) > 2.0f) {
+    set_control_both(inst, "chorus_voices", 2.0f);
   }
 
   if (inst->fx_bypass) {
