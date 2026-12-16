@@ -2,7 +2,7 @@
   "id": "vial",
   "name": "Vial",
   "abbrev": "VIAL",
-  "version": "1.0",
+  "version": "1.1",
   "description": "Vi(t)al polyphonic wavetable synthesizer",
   "author": "Matt Tytel / Gregory Buchenberger (port: andree182))",
   "license": "GPL-3.0",
